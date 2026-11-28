@@ -20,6 +20,8 @@ export type FeedEventType =
   | "task.start"
   | "task.done"
   | "task.review"
+  | "task.review.start"
+  | "task.review.end"
   | "task.block"
   | "task.unblock"
   | "task.reset"
@@ -52,6 +54,15 @@ export interface FeedEvent {
   type: FeedEventType;
   target?: string;
   preview?: string;
+  review?: { id: string; attempt: number; dispatcher_id?: string };
+}
+
+const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+function sanitizeReview(review: FeedEvent["review"]): FeedEvent["review"] {
+  if (!review || !UUID.test(review.id) || !Number.isSafeInteger(review.attempt) || review.attempt < 0) return undefined;
+  return { id: review.id, attempt: review.attempt,
+    dispatcher_id: review.dispatcher_id && UUID.test(review.dispatcher_id) ? review.dispatcher_id : undefined };
 }
 
 function feedPath(cwd: string): string {
@@ -83,6 +94,7 @@ export function sanitizeFeedEvent(event: FeedEvent): FeedEvent {
     agent: sanitizeAgentName(event.agent),
     target: sanitizeInlineText(event.target),
     preview: sanitizeInlineText(event.preview),
+    ...(event.review === undefined ? {} : { review: sanitizeReview(event.review) }),
   };
 }
 
@@ -226,6 +238,8 @@ const CREW_EVENT_TYPES = new Set<FeedEventType>([
   "task.start",
   "task.done",
   "task.review",
+  "task.review.start",
+  "task.review.end",
   "task.block",
   "task.unblock",
   "task.reset",
@@ -284,6 +298,8 @@ export function formatFeedLine(event: FeedEvent): string {
     case "task.start": line += withPreview(` started ${target}`); break;
     case "task.done": line += withPreview(` completed ${target}`); break;
     case "task.review": line += withPreview(` reviewed ${target}`); break;
+    case "task.review.start": line += ` started reviewing ${target}`; break;
+    case "task.review.end": line += ` finished reviewing ${target}`; break;
     case "task.block": line += withPreview(` blocked ${target}`); break;
     case "task.unblock": line += withPreview(` unblocked ${target}`); break;
     case "task.reset": line += withPreview(` reset ${target}`); break;

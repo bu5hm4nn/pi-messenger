@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { CrewProgressProjection, CrewProgressRun } from "../../crew/progress/projection.ts";
-import { CREW_PROGRESS_FRAME_MS, CREW_PROGRESS_REFRESH_MS, CREW_PROGRESS_WIDGET_ID,
+import { CREW_PROGRESS_FRAME_MS, CREW_PROGRESS_REFRESH_MS, CREW_PROGRESS_RETENTION_MS, CREW_PROGRESS_WIDGET_ID,
 	createCrewProgressController, registerCrewProgressUi, renderCrewProgressWidget,
 	type CrewProgressWidgetFactory } from "../../crew/progress/widget.ts";
 
@@ -255,6 +255,47 @@ describe("crew progress controller", () => {
 		expect(view?.render(160).join("\n")).toMatch(/crew done — not story acceptance[\s\S]+✓ Dispatcher · completed/);
 		expect(theme.fg.mock.calls.map(([tone]) => tone)).toEqual(["success", "success"]);
 		controller.dispose();
+	});
+
+	test("removes a settled run after ten seconds, even while another run is working", () => {
+		vi.useFakeTimers();
+		let current = projection(ordinaryRun(), scopedRun({ dispatcher: { state: "active", activity: "waiting" } }));
+		const setWidget = vi.fn<(id: string, content: CrewProgressWidgetFactory | undefined) => void>();
+		const controller = createCrewProgressController({ cwd: () => "/board", setWidget, read: () => current });
+		controller.refresh();
+		const view = setWidget.mock.calls[0]?.[1]?.({});
+		const render = () => view!.render(180).join("\n");
+		vi.advanceTimersByTime(2 * CREW_PROGRESS_RETENTION_MS);
+		expect(render()).toContain("waiting for dispatcher");
+
+		current = projection(ordinaryRun(), scopedRun({ dispatcher: { state: "exited" } }));
+		controller.refresh();
+		vi.advanceTimersByTime(CREW_PROGRESS_RETENTION_MS - 1);
+		controller.refresh();
+		expect(render()).toContain("Dispatcher · completed");
+		vi.advanceTimersByTime(1);
+		expect(render()).not.toContain("scoped");
+		expect(render()).toContain("sprint-35");
+		controller.dispose();
+	});
+
+	test("hides idle outcomes without remounting on poll, and reappears when work resumes", () => {
+		vi.useFakeTimers();
+		const failed = ordinaryRun({ status: "queued", running: false, dispatcher: { state: "failed", exitCode: 1 } });
+		let current = projection(failed);
+		const setWidget = vi.fn<(id: string, content: CrewProgressWidgetFactory | undefined) => void>();
+		const controller = createCrewProgressController({ cwd: () => "/board", setWidget, read: () => current });
+		controller.refresh();
+		expect(renderFactory(setWidget.mock.calls[0]?.[1]).join("\n")).toContain("failed (exit 1)");
+		vi.advanceTimersByTime(CREW_PROGRESS_RETENTION_MS);
+		expect(setWidget.mock.calls.at(-1)).toEqual([CREW_PROGRESS_WIDGET_ID, undefined]);
+		controller.refresh();
+		expect(setWidget).toHaveBeenCalledTimes(2);
+		current = projection(ordinaryRun());
+		controller.refresh();
+		expect(setWidget.mock.calls.at(-1)?.[1]).toBeTypeOf("function");
+		controller.dispose();
+		expect(vi.getTimerCount()).toBe(0);
 	});
 
 	test("dispatcher stays still while waiting for workers, then spins during its own turn", () => {

@@ -8,7 +8,7 @@ Run these commands from the pi-messenger root in a separate terminal tab. The wi
 node --experimental-strip-types demo/crew-progress/launch.mjs --scenario all
 ```
 
-The real widget renders deterministic observations. No Crew backend, provider credentials, or model calls are needed. Each step lasts four seconds; the last state stays visible. Pick `review-retry`, `review-blocked`, `dispatcher-failed`, `dispatcher-stopped`, or `observation-lost` to play only that case.
+The real widget renders deterministic observations. No Crew backend, provider credentials, or model calls are needed. Each step lasts four seconds. An inactive run stays visible for ten seconds, then the widget clears, just as in a live run. Pick `review-retry`, `review-blocked`, `dispatcher-failed`, `dispatcher-stopped`, or `observation-lost` to play only that case.
 
 The scenario and board-to-widget tests live in `tests/e2e/`. To include the real fullscreen check, use Pi 1.7 (or a compatible version) and `tmux`. The TypeScript test driver uses a private tmux server to provide a terminal without touching your existing sessions. Set `PI_BIN` to the Pi executable explicitly so npm does not select an older repo-local CLI:
 

@@ -38,9 +38,11 @@ describe("offline Crew demos", () => {
 });
 
 test.runIf(process.env.PI_MESSENGER_E2E === "1")("fullscreen Pi shows the shared demo's review transition", async () => {
-	const { compact, reviewing, blocked } = await runCrewProgressPty();
+	const { compact, reviewing, blocked, cleared } = await runCrewProgressPty();
 	expect(compact).toContain("Ctrl+O expand");
 	expect(reviewing).toContain("Ctrl+O collapse");
 	expect(reviewing).toContain("task-1 Write alpha.txt · reviewing");
 	expect(blocked).toContain("task-1 Write alpha.txt · blocked [MAJOR_RETHINK]");
-}, 23_000);
+	expect(cleared).not.toContain("demo-review-blocked");
+	expect(cleared).not.toContain("Write alpha.txt");
+}, 35_000);

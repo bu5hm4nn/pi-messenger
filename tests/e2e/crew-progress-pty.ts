@@ -14,19 +14,19 @@ function isolatedTerminal() {
   });
 }
 
-async function waitForScreen(capture: () => string, expected: string, timeoutMs: number): Promise<string> {
+async function waitForScreen(capture: () => string, expected: string, timeoutMs: number, present = true): Promise<string> {
   const deadline = performance.now() + timeoutMs;
   let screen: string;
   do {
     screen = capture();
-    if (screen.includes(expected)) return screen;
+    if (screen.includes(expected) === present) return screen;
     await delay(100);
   } while (performance.now() < deadline);
-  throw new Error(`Pi PTY replay did not show ${JSON.stringify(expected)}:\n${screen}`);
+  throw new Error(`Pi PTY replay did not ${present ? "show" : "clear"} ${JSON.stringify(expected)}:\n${screen}`);
 }
 
 /** Drive real fullscreen Pi through a private tmux server, never the user's sessions. */
-export async function runCrewProgressPty(): Promise<{ compact: string; reviewing: string; blocked: string }> {
+export async function runCrewProgressPty(): Promise<{ compact: string; reviewing: string; blocked: string; cleared: string }> {
   const tmux = isolatedTerminal();
   const capture = () => tmux("capture-pane", "-p", "-t", "demo");
   try {
@@ -36,8 +36,9 @@ export async function runCrewProgressPty(): Promise<{ compact: string; reviewing
     tmux("send-keys", "-t", "demo", "C-o");
     const reviewing = await waitForScreen(capture, "Write alpha.txt · reviewing", 6_000);
     const blocked = await waitForScreen(capture, "MAJOR_RETHINK", 6_000);
+    const cleared = await waitForScreen(capture, "demo-review-blocked", 12_000, false);
     tmux("send-keys", "-t", "demo", "/quit", "Enter");
-    return { compact, reviewing, blocked };
+    return { compact, reviewing, blocked, cleared };
   } finally {
     try { tmux("kill-server"); } catch { /* The private server may already have exited. */ }
   }

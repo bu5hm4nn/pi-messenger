@@ -7,6 +7,7 @@ import { readCrewProgress, type CrewProgressProjection, type CrewProgressRun, ty
 export const CREW_PROGRESS_WIDGET_ID = "pi-messenger-crew-progress";
 export const CREW_PROGRESS_REFRESH_MS = 5000;
 export const CREW_PROGRESS_FRAME_MS = 120;
+export const CREW_PROGRESS_RETENTION_MS = 10_000;
 const COMPACT_TASK_LIMIT = 6;
 const COMPACT_STATE_ORDER = { running: 0, review: 1, blocked: 2, queued: 3, completed: 4, unknown: 5 };
 const SPINNER = Array.from("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏");
@@ -206,6 +207,34 @@ export interface CrewProgressControllerOptions {
 	setWidget: (id: string, content: CrewProgressWidgetFactory | undefined) => void;
 }
 
+function visibilityKey(run: CrewProgressRun): string {
+	return JSON.stringify([run.scope, run.run_id, run.sprint_id, run.generation]);
+}
+
+/** Keep the last result briefly, without letting polling bring it back. */
+function createRunRetention() {
+	const deadlines = new Map<string, number>();
+	return (runs: CrewProgressRun[], now: number) => {
+		const seen = new Set<string>();
+		let next = Infinity;
+		const visible = runs.filter((run) => {
+			const key = visibilityKey(run);
+			seen.add(key);
+			if (runIsRunning(run) || dispatcherIsLive(run)) {
+				deadlines.delete(key);
+				return true;
+			}
+			const deadline = deadlines.get(key) ?? now + CREW_PROGRESS_RETENTION_MS;
+			deadlines.set(key, deadline);
+			if (deadline <= now) return false;
+			next = Math.min(next, deadline);
+			return true;
+		});
+		for (const key of deadlines.keys()) if (!seen.has(key)) deadlines.delete(key);
+		return { visible, next };
+	};
+}
+
 export function createCrewProgressController(options: CrewProgressControllerOptions) {
 	const read = options.read ?? ((cwd) => readCrewProgress(cwd, true));
 	let runs: CrewProgressRun[] = [];
@@ -214,6 +243,9 @@ export function createCrewProgressController(options: CrewProgressControllerOpti
 	let animation: ReturnType<typeof setInterval> | undefined;
 	let frame = 0;
 	let disposed = false;
+	const retain = createRunRetention();
+	let latest: CrewProgressRun[] = [];
+	let cleanup: ReturnType<typeof setTimeout> | undefined;
 
 	function syncAnimation(): void {
 		if (!runs.some((run) => runIsRunning(run) || dispatcherInTurn(run))) {
@@ -275,9 +307,25 @@ export function createCrewProgressController(options: CrewProgressControllerOpti
 		else requestRender?.();
 	}
 
+	function present(): void {
+		if (cleanup !== undefined) clearTimeout(cleanup);
+		cleanup = undefined;
+		const now = Date.now();
+		const { visible, next } = retain(latest, now);
+		update(visible);
+		if (Number.isFinite(next)) {
+			cleanup = setTimeout(present, next - now);
+			cleanup.unref?.();
+		}
+	}
+
 	return {
-		refresh() { if (!disposed) update(read(options.cwd()).runs); },
-		dispose() { disposed = true; update([]); },
+		refresh() {
+			if (disposed) return;
+			latest = read(options.cwd()).runs;
+			present();
+		},
+		dispose() { disposed = true; latest = []; present(); },
 	};
 }
 

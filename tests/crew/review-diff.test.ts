@@ -89,6 +89,25 @@ describe("reviewImplementation diff source", () => {
     return spawnAgentsMock.mock.calls[0][0][0].task as string;
   }
 
+  it("reports the task attempt's review start and ends it even if the reviewer rejects", async () => {
+    const { cwd, taskId } = await createReviewedTask();
+    const { readFeedEvents } = await import("../../feed.ts");
+    const { reviewImplementation } = await import("../../crew/handlers/review.ts");
+    const dispatcherId = "11111111-2222-4333-8444-555555555555";
+    vi.stubEnv("PI_MESSENGER_DISPATCHER_ID", dispatcherId);
+    try {
+      spawnAgentsMock.mockImplementationOnce(async () => {
+        const [start] = readFeedEvents(cwd, 1);
+        expect(start).toMatchObject({ type: "task.review.start", target: taskId,
+          review: { id: expect.any(String), attempt: 1, dispatcher_id: dispatcherId } });
+        throw new Error("reviewer rejected");
+      });
+      await expect(reviewImplementation(cwd, taskId)).rejects.toThrow("reviewer rejected");
+      const [start, end] = readFeedEvents(cwd, 2);
+      expect(end).toMatchObject({ type: "task.review.end", target: taskId, review: start!.review });
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it("diffs the task branch (three-dot), not main checkout HEAD", async () => {
     const { cwd, taskId } = await createReviewedTask();
 

@@ -1,0 +1,50 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Vitest and fullscreen Pi E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.13.1'
+          cache: npm
+
+      - name: Install repository dependencies
+        run: npm ci
+
+      - name: Set up offline fullscreen test tools
+        run: |
+          if ! command -v tmux >/dev/null; then
+            sudo apt-get update
+            version=$(apt-cache policy tmux | awk '/Candidate:/ { print $2 }')
+            test -n "$version" && test "$version" != '(none)'
+            echo "Installing Ubuntu's stable tmux package: $version"
+            sudo apt-get install -y --no-install-recommends "tmux=$version"
+          fi
+          tmux -V
+          # The lockfile's Pi is for extension development; the E2E needs a newer CLI.
+          npm install --prefix "$RUNNER_TEMP/pi-e2e" --no-audit --no-fund @earendil-works/pi-coding-agent@1.7.0
+          pi_bin="$RUNNER_TEMP/pi-e2e/node_modules/.bin/pi"
+          "$pi_bin" --version
+          echo "PI_BIN=$pi_bin" >> "$GITHUB_ENV"
+
+      - name: Run test suite (including offline E2E)
+        env:
+          PI_MESSENGER_E2E: '1'
+        run: npm test

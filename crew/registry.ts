@@ -6,6 +6,8 @@
  */
 
 import type { ChildProcess } from "node:child_process";
+import { join } from "node:path";
+import { observeDispatcherTask } from "./progress/crew-dispatcher-state.mjs";
 import type { CoordinationLevel } from "./utils/config.ts";
 
 interface BaseWorkerEntry {
@@ -13,6 +15,8 @@ interface BaseWorkerEntry {
   name: string;
   cwd: string;
   taskId: string;
+  /** Dispatch reservation held for the assigned task, if any. */
+  dispatchToken?: string;
 }
 
 export interface RegularWorker extends BaseWorkerEntry {
@@ -23,8 +27,6 @@ export interface LobbyWorkerEntry extends BaseWorkerEntry {
   type: "lobby";
   lobbyId: string;
   assignedTaskId: string | null;
-  /** Dispatch reservation held for the assigned task, if any. */
-  dispatchToken?: string;
   coordination: CoordinationLevel;
   startedAt: number;
   promptTmpDir: string | null;
@@ -34,17 +36,33 @@ export interface LobbyWorkerEntry extends BaseWorkerEntry {
 export type WorkerEntry = RegularWorker | LobbyWorkerEntry;
 
 const workers = new Map<string, WorkerEntry>();
+const stopObservation = new Map<string, () => void>();
+
+/** Display evidence only: require a spawned process and its exact reservation. */
+export function workerActivity(entry: WorkerEntry) {
+  const taskId = entry.type === "lobby" ? entry.assignedTaskId : entry.taskId;
+  if (!taskId || !entry.dispatchToken || !entry.proc.pid || entry.proc.exitCode !== null || entry.proc.signalCode != null) return;
+  return { kind: "worker" as const, taskId, dispatchToken: entry.dispatchToken, owner: entry.name };
+}
 
 function makeKey(cwd: string, taskId: string): string {
   return `${cwd}::${taskId}`;
 }
 
 export function registerWorker(entry: WorkerEntry): void {
-  workers.set(makeKey(entry.cwd, entry.taskId), entry);
+  const key = makeKey(entry.cwd, entry.taskId);
+  stopObservation.get(key)?.();
+  workers.set(key, entry);
+  stopObservation.set(key, observeDispatcherTask(join(entry.cwd, ".pi", "messenger", "crew"), () => workerActivity(entry)));
 }
 
-export function unregisterWorker(cwd: string, taskId: string): void {
-  workers.delete(makeKey(cwd, taskId));
+export function unregisterWorker(cwd: string, taskId: string, proc: ChildProcess): void {
+  const key = makeKey(cwd, taskId);
+  // A reset can let a new process register before the old child emits close.
+  if (workers.get(key)?.proc !== proc) return;
+  stopObservation.get(key)?.();
+  stopObservation.delete(key);
+  workers.delete(key);
 }
 
 export function findWorkerByTask(cwd: string, taskId: string): WorkerEntry | null {
@@ -79,12 +97,12 @@ export function killWorkerByTask(cwd: string, taskId: string): boolean {
 }
 
 export function killAll(cwd?: string): void {
-  for (const [key, entry] of workers.entries()) {
+  for (const entry of workers.values()) {
     if (cwd && entry.cwd !== cwd) continue;
     if (entry.proc.exitCode === null && !entry.proc.killed) {
       entry.proc.kill("SIGTERM");
     }
-    workers.delete(key);
+    unregisterWorker(entry.cwd, entry.taskId, entry.proc);
   }
 }
 

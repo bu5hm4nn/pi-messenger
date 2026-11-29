@@ -220,7 +220,7 @@ export function spawnLobbyWorker(
     try {
     const displayId = worker.assignedTaskId ?? taskId;
     removeLiveWorker(cwd, displayId);
-    unregisterWorker(cwd, taskId);
+    unregisterWorker(cwd, taskId, proc);
     if (worker.promptTmpDir) {
       try { fs.rmSync(worker.promptTmpDir, { recursive: true, force: true }); } catch {}
     }
@@ -437,7 +437,7 @@ export function shutdownLobbyWorkers(cwd: string): void {
     }
     const displayId = worker.assignedTaskId ?? worker.taskId;
     removeLiveWorker(cwd, displayId);
-    unregisterWorker(cwd, worker.taskId);
+    unregisterWorker(cwd, worker.taskId, worker.proc);
     if (worker.promptTmpDir) {
       try { fs.rmSync(worker.promptTmpDir, { recursive: true, force: true }); } catch {}
     }
@@ -541,7 +541,7 @@ export function removeLobbyWorkerByIndex(cwd: string): boolean {
     worker.proc.kill("SIGTERM");
   }
   removeLiveWorker(cwd, worker.taskId);
-  unregisterWorker(cwd, worker.taskId);
+  unregisterWorker(cwd, worker.taskId, worker.proc);
   if (worker.promptTmpDir) {
     try { fs.rmSync(worker.promptTmpDir, { recursive: true, force: true }); } catch {}
   }

@@ -285,6 +285,8 @@ The parent becomes a milestone that auto-completes when all subtasks are done.`;
       status: "todo",
       depends_on: subtaskIds,
       pending_split: undefined,
+      // Retain the feedback, but it describes the former implementation, not the milestone.
+      last_review_attempt: undefined,
       started_at: undefined,
       completed_at: undefined,
       base_commit: undefined,

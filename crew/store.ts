@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { execSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import type { Plan, ReviewFeedback, Task, TaskApproval, TaskApprovalDecisionStatus, TaskEvidence, TaskStatus } from "./types.ts";
+import type { Plan, ReviewAttempt, ReviewFeedback, Task, TaskApproval, TaskApprovalDecisionStatus, TaskEvidence, TaskStatus } from "./types.ts";
 import { allocateTaskId } from "./id-allocator.ts";
 import { normalizeRiskLabels } from "./utils/risk-labels.ts";
 import {
@@ -1077,6 +1077,7 @@ const REOPEN_CLEARS: Partial<Task> = {
   completed_dispatch: undefined,
   blocked_reason: undefined,
   dispatch_token: undefined,
+  last_review_attempt: undefined,
 };
 
 /**
@@ -1397,6 +1398,17 @@ export interface ReviewAttribution {
   dispatchToken?: string;
   /** Fallback attribution for tokenless (lobby/manual) completions. */
   owner?: string;
+  /** Display attribution; not an additional applyReview gate. */
+  reviewedAttempt?: ReviewAttempt;
+}
+
+export function reviewAttempt(task: Task): ReviewAttempt {
+  return {
+    reviewed_status: task.status,
+    created_at: task.created_at,
+    attempt_count: task.attempt_count,
+    generation: task.generation ?? 0,
+  };
 }
 
 /**
@@ -1443,6 +1455,9 @@ export function applyReview(
       }
     }
 
+    // A NEEDS_WORK review reopens this very attempt; show its verdict on the
+    // queued row until another claim, edit or explicit reset supersedes it.
+    updates.last_review_attempt = attribution.reviewedAttempt ?? reviewAttempt(task);
     return updates;
   });
 }

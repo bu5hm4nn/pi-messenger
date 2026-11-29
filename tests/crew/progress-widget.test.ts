@@ -5,6 +5,7 @@
 // a fake ExtensionAPI/ctx; no real TUI, store or crew runtime is involved.
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import type { CrewProgressProjection, CrewProgressRun } from "../../crew/progress/projection.ts";
 import { CREW_PROGRESS_FRAME_MS, CREW_PROGRESS_REFRESH_MS, CREW_PROGRESS_RETENTION_MS, CREW_PROGRESS_WIDGET_ID,
 	createCrewProgressController, registerCrewProgressUi, renderCrewProgressWidget,
@@ -105,7 +106,7 @@ describe("crew progress widget rendering", () => {
 	});
 
 	test("shows a separate dispatcher thread above tasks, even when collapsed", () => {
-		const queued = ordinaryRun({ status: "queued", running: false, completed_count: 0,
+		const queued = ordinaryRun({ status: "queued", running: false, task_count: 1, completed_count: 0,
 			tasks: [{ crew_task_id: "task-1", title: "Waiting for dispatch", state: "queued" }],
 			dispatcher: { state: "active" },
 		});
@@ -144,9 +145,9 @@ describe("crew progress widget rendering", () => {
 			tasks_truncated: 10,
 		});
 		const lines = renderCrewProgressWidget(projection(run), true);
-		// Ctrl+O shows every observed task, with the unobserved remainder explicit.
+		// Ctrl+O shows every projected row, with the hidden remainder explicit.
 		expect(lines).toHaveLength(1 + 30 + 1);
-		expect(lines.at(-1)).toMatch(/… 10 more tasks \(not observed\)/);
+		expect(lines.at(-1)).toMatch(/… 10 more tasks \(not shown\)/);
 	});
 
 	test("no runs render nothing so the host can clear the widget", () => {
@@ -298,6 +299,44 @@ describe("crew progress controller", () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
+	test("a changed board or dispatcher outcome gets ten seconds, but duplicate observations do not", () => {
+		vi.useFakeTimers();
+		const queued = ordinaryRun({ status: "queued", running: false, task_count: 1, completed_count: 0,
+			dispatcher: { state: "failed", exitCode: 1 },
+			tasks: [{ crew_task_id: "task-1", title: "Waiting work", state: "queued" }],
+		});
+		let current = projection(queued);
+		const setWidget = vi.fn<(id: string, content: CrewProgressWidgetFactory | undefined) => void>();
+		const controller = createCrewProgressController({ cwd: () => "/board", setWidget, read: () => current });
+		controller.refresh();
+		vi.advanceTimersByTime(CREW_PROGRESS_RETENTION_MS);
+		expect(setWidget.mock.calls.at(-1)?.[1]).toBeUndefined();
+
+		const blocked = { ...queued, status: "blocked" as const,
+			tasks: [{ ...queued.tasks[0]!, state: "blocked" as const }] };
+		current = projection(blocked);
+		controller.refresh();
+		expect(renderFactory(setWidget.mock.calls.at(-1)?.[1])[0]).toContain("blocked — not running");
+		vi.advanceTimersByTime(CREW_PROGRESS_RETENTION_MS - 1);
+		const heartbeat = { state: "failed" as const, exitCode: 1, at: Date.now() };
+		current = { observed_at: new Date().toISOString(), runs: [{ ...blocked, dispatcher: heartbeat }] };
+		controller.refresh();
+		expect(setWidget).toHaveBeenCalledTimes(3);
+		vi.advanceTimersByTime(1);
+		expect(setWidget.mock.calls.at(-1)?.[1]).toBeUndefined();
+		controller.refresh();
+		expect(setWidget).toHaveBeenCalledTimes(4);
+
+		current = projection({ ...blocked, dispatcher: { state: "failed", exitCode: 7 } });
+		controller.refresh();
+		expect(renderFactory(setWidget.mock.calls.at(-1)?.[1])[1]).toContain("failed (exit 7)");
+		vi.advanceTimersByTime(CREW_PROGRESS_RETENTION_MS);
+		controller.refresh();
+		expect(setWidget).toHaveBeenCalledTimes(6);
+		expect(setWidget.mock.calls.at(-1)?.[1]).toBeUndefined();
+		controller.dispose();
+	});
+
 	test("dispatcher stays still while waiting for workers, then spins during its own turn", () => {
 		vi.useFakeTimers();
 		const read = vi.fn(() => projection(ordinaryRun({ dispatcher: { state: "active", activity: "waiting" } })));
@@ -383,6 +422,25 @@ describe("crew progress controller", () => {
 		})();
 		const lines = renderFactory(content, 20);
 		expect(lines.every((line) => line.length <= 20)).toBe(true);
+		const header = renderFactory(content, 200)[0]!; // all single-cell glyphs
+		expect(renderFactory(content, header.length)[0]).toBe(header);
+		expect(renderFactory(content, header.length - 1)[0]).toBe(`${header.slice(0, -2)}…`);
+	});
+
+	test("a blocked header is not truncated when it exactly fits Pi's visible width", () => {
+		const setWidget = vi.fn<(id: string, content: CrewProgressWidgetFactory | undefined) => void>();
+		const controller = createCrewProgressController({ cwd: () => "/s", setWidget,
+			read: () => projection(ordinaryRun({ status: "blocked", running: false })),
+		});
+		try {
+			controller.refresh();
+			const view = setWidget.mock.calls[0]![1]!({});
+			const header = view.render(200)[0]!;
+			expect(header).toContain("blocked — not running");
+			expect(view.render(visibleWidth(header))[0]).toBe(header);
+		} finally {
+			controller.dispose();
+		}
 	});
 });
 

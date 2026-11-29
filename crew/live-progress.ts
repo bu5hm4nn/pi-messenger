@@ -9,6 +9,24 @@ export interface LiveWorkerInfo {
   startedAt: number;
 }
 
+// The work call remains in flight between worker drain and auto-review, even
+// when all task records already say done. This is display-only, not a gate.
+const workCalls = new Map<string, Map<symbol, string>>();
+
+export function beginWorkActivity(cwd: string, planCreatedAt: string): () => void {
+  const calls = workCalls.get(cwd) ?? new Map<symbol, string>();
+  const id = Symbol();
+  calls.set(id, planCreatedAt);
+  workCalls.set(cwd, calls);
+  return () => {
+    if (calls.delete(id) && calls.size === 0) workCalls.delete(cwd);
+  };
+}
+
+export function hasWorkActivity(cwd: string, planCreatedAt: string): boolean {
+  return Array.from(workCalls.get(cwd)?.values() ?? []).includes(planCreatedAt);
+}
+
 const liveWorkers = new Map<string, LiveWorkerInfo>();
 const listeners = new Set<() => void>();
 

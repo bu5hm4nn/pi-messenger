@@ -95,6 +95,8 @@ Crew turns a PRD into a dependency graph of tasks, then executes them in paralle
 
 Crew logs are per project, under that project's working directory: `.pi/messenger/crew/`. For example, if you run Crew from `/path/to/my-app`, the planner log lives at `/path/to/my-app/.pi/messenger/crew/planning-progress.md`.
 
+The widget dismisses an inactive outcome after ten seconds. A changed board or dispatcher outcome gets a new ten-second window; polling alone does not bring it back. Progress uses current task records and matching live evidence, not historical feed entries. A separate Pi watching a board without an [observed dispatcher launch](demo/crew-progress/README.md#observed-launch-host-contract) can show persisted outcomes, but cannot confirm that an `in_progress` task is running, show a live review, or infer the detached process's exit.
+
 ### Workflow
 
 1. **Plan** — Planner explores the codebase and PRD, drafts tasks with dependencies. A reviewer checks the plan; the planner refines until SHIP or `maxPasses` is reached. History is stored in `planning-progress.md`.

@@ -1,8 +1,11 @@
 // Read-only Crew board projection. Hosts supply scope identity when they have one.
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
-import { readDispatcher, type DispatcherProgress } from "./crew-dispatcher-state.mjs";
+import { basename, join } from "node:path";
+import { readDispatcher, readDispatcherTasks, type DispatcherProgress } from "./crew-dispatcher-state.mjs";
 import { activeTaskReviews } from "./review-activity.ts";
+import { getLiveWorkers, workerActivity } from "../registry.ts";
+import { hasWorkActivity } from "../live-progress.ts";
 
 /** Which sanctioned run scope a progress row describes. */
 export type CrewRunScope = "ordinary" | "scoped";
@@ -12,7 +15,7 @@ export type CrewRunScope = "ordinary" | "scoped";
 export type CrewTaskState = "queued" | "running" | "review" | "blocked" | "completed" | "unknown";
 
 /** Run-level state. `stale` never carries `running: true`. */
-export type CrewRunStatus = "running" | "queued" | "blocked" | "finished" | "stopped" | "stale";
+export type CrewRunStatus = "running" | "queued" | "blocked" | "finished" | "settling" | "unknown" | "stopped" | "stale";
 
 export interface CrewProgressTask {
 	crew_task_id: string;
@@ -41,7 +44,7 @@ export interface CrewProgressRun {
 	code_revision?: string;
 	/** True only when the recorded identity still matches the current run config. */
 	verified: boolean;
-	/** True only for a verified run with at least one running task. */
+	/** True only for a verified run with at least one running or reviewing task. */
 	running: boolean;
 	status: CrewRunStatus;
 	/** Process observation; distinct from any task's execution or completion. */
@@ -50,6 +53,10 @@ export interface CrewProgressRun {
 	reviewer?: CrewRoleSettings;
 	task_count: number;
 	completed_count: number;
+	/** Full-board counts, including rows omitted from the detail list. */
+	task_state_counts?: Record<CrewTaskState, number>;
+	/** Fingerprint of meaningful task outcomes across the full board. */
+	task_outcome_key?: string;
 	/** Bounded task list (see tasks_truncated for the exact remainder). */
 	tasks: CrewProgressTask[];
 	tasks_truncated: number;
@@ -64,7 +71,7 @@ export interface CrewProgressProjection {
 /** Bounded read: the widest task list the UI will ever receive per run. */
 export const CREW_PROGRESS_TASK_LIMIT = 50;
 const TITLE_LIMIT = 120;
-const VERDICT_LIMIT = 40;
+export const CREW_TASK_STATE_ORDER = { running: 0, review: 1, blocked: 2, queued: 3, completed: 4, unknown: 5 };
 
 type JsonObject = Record<string, unknown>;
 
@@ -97,104 +104,106 @@ function bounded(value: string, limit: number): string {
 	return value.length <= limit ? value : `${value.slice(0, Math.max(0, limit - 1))}…`;
 }
 
-function taskState(status: unknown): CrewTaskState {
+function reviewMatches(review: JsonObject, task: JsonObject): boolean {
+	return typeof review.createdAt === "string" && review.createdAt === task.created_at
+		&& review.attempt === (task.attempt_count ?? 0) && review.generation === (task.generation ?? 0)
+		&& review.status === task.status && review.dispatchToken === (task.completed_dispatch ?? task.dispatch_token)
+		&& review.owner === (task.completed_by ?? task.assigned_to)
+		&& review.startedAt === task.started_at && review.completedAt === task.completed_at;
+}
+
+function reviewVerdict(task: JsonObject): string | undefined {
+	const attempt = task.last_review_attempt;
+	if (!isObject(attempt) || typeof attempt.created_at !== "string" || attempt.created_at !== task.created_at
+		|| attempt.attempt_count !== (task.attempt_count ?? 0) || attempt.generation !== (task.generation ?? 0)) return;
+	// A manual review of ongoing work is not a review of the later completion.
+	// Reviews of done attempts may also appear on their reopened/blocked rows.
+	if (attempt.reviewed_status !== "done"
+		&& !(attempt.reviewed_status === "in_progress" && task.status === "in_progress")) return;
+	const verdict = stringField(task.last_review, "verdict");
+	if (verdict === "SHIP" || verdict === "NEEDS_WORK" || verdict === "MAJOR_RETHINK") return verdict;
+}
+
+function taskState(task: JsonObject, activities: JsonObject[]): CrewTaskState {
+	const status = task.status;
+	if ((status === "done" || status === "in_progress")
+		&& activities.some((activity) => activity.kind === "review" && reviewMatches(activity, task))) return "review";
 	switch (status) {
 		case "todo": return "queued";
-		case "in_progress": return "running";
+		case "in_progress": return hasWorker(task, activities) ? "running" : "unknown";
 		case "blocked": return "blocked";
-		case "review": case "in_review": return "review";
 		case "done": case "completed": case "reviewed": return "completed";
 		default: return "unknown";
 	}
 }
 
-/**
- * Observe the Crew engine's typed review boundaries and final verdicts. An
- * unreadable feed contributes nothing; board status stays authoritative unless
- * a live dispatcher on the same task attempt has recorded a review start.
- */
-type ActiveReview = { id: string; attempt: number };
-
-function reviewActivity(active: Map<string, ActiveReview>, target: string, event: JsonObject, launchId?: string): void {
-	const review = event.review;
-	if (!launchId || !isObject(review) || review.dispatcher_id !== launchId || typeof review.id !== "string"
-		|| typeof review.attempt !== "number" || !Number.isSafeInteger(review.attempt) || review.attempt < 0) return;
-	if (event.type === "task.review.start") active.set(target, { id: review.id, attempt: review.attempt });
-	if (event.type === "task.review.end" && active.get(target)?.id === review.id) active.delete(target);
+function hasWorker(task: JsonObject, activities: JsonObject[]): boolean {
+	const completed = task.status === "done";
+	const token = stringField(task, completed ? "completed_dispatch" : "dispatch_token");
+	const owner = stringField(task, completed ? "completed_by" : "assigned_to");
+	return !!token && !!owner && activities.some((activity) => activity.kind === "worker"
+		&& activity.dispatchToken === token && activity.owner === owner);
 }
 
-function reviewEvidence(feedPath: string, dispatcher?: DispatcherProgress) {
-	const verdicts = new Map<string, string>();
-	const active = new Map<string, ActiveReview>();
-	let text: string;
-	try { text = readFileSync(feedPath, "utf8"); } catch { return { verdicts, active }; }
-	const launchId = dispatcher?.state === "active" ? dispatcher.launchId : undefined;
-	for (const line of text.split("\n")) {
-		if (!line.trim()) continue;
-		let event: unknown;
-		try { event = JSON.parse(line); } catch { continue; }
-		if (!isObject(event) || typeof event.target !== "string") continue;
-		if (event.type !== "task.review") { reviewActivity(active, event.target, event, launchId); continue; }
-		const verdict = /\b(MAJOR_RETHINK|NEEDS_WORK|SHIP)\b/.exec(stringField(event, "preview") ?? "")?.[1];
-		if (verdict !== undefined) verdicts.set(event.target, verdict);
+function taskActivities(boardDir: string, dispatcher?: DispatcherProgress, localCwd?: string): Map<string, JsonObject[]> {
+	const activities = new Map<string, JsonObject[]>();
+	const add = (activity: unknown) => {
+		if (!isObject(activity) || typeof activity.taskId !== "string") return;
+		const entries = activities.get(activity.taskId) ?? [];
+		entries.push(activity);
+		activities.set(activity.taskId, entries);
+	};
+	if (dispatcher?.state === "active" && dispatcher.launchId) {
+		for (const activity of readDispatcherTasks(boardDir, dispatcher.launchId)) add(activity);
 	}
-	return { verdicts, active };
+	if (localCwd) {
+		for (const entry of getLiveWorkers(localCwd)) add(workerActivity(entry));
+		for (const review of activeTaskReviews(localCwd)) add(review);
+	}
+	return activities;
 }
 
-interface TaskRead {
-	tasks: CrewProgressTask[];
-	total: number;
-	completed: number;
-}
-
-/** Read a crew board's task JSONs. States are only mapped when the run identity
- * is verified; otherwise every state is `unknown` (never `running`). */
-function boardTasks(crewDir: string, verified: boolean, feedPath: string, dispatcher?: DispatcherProgress, localReviews = new Map<string, number>()): TaskRead {
+/** Read the full board before limiting its rows. An unverified run cannot
+ * borrow worker, review or verdict evidence from its board. */
+function boardTasks(crewDir: string, verified: boolean, activities: Map<string, JsonObject[]>) {
 	const directory = join(crewDir, "tasks");
-	const { verdicts, active } = reviewEvidence(feedPath, dispatcher);
+	const counts = { running: 0, review: 0, blocked: 0, queued: 0, completed: 0, unknown: 0 };
 	const tasks: CrewProgressTask[] = [];
-	let completed = 0;
+	const outcomes = createHash("sha256");
+	let workerDraining = false;
 	for (const name of readDirectory(directory)) {
 		if (!/^task-\d+\.json$/.test(name)) continue;
 		const crewTaskId = basename(name, ".json");
 		const record = readJson(join(directory, name));
-		const rawState = verified ? taskState((record as JsonObject | undefined)?.status) : "unknown";
+		const observed = activities.get(crewTaskId) ?? [];
+		const state = verified && isObject(record) ? taskState(record, observed) : "unknown";
+		counts[state] += 1;
+		if (state === "completed" && isObject(record) && hasWorker(record, observed)) workerDraining = true;
+		const verdict = verified && state !== "review" && isObject(record) ? reviewVerdict(record) : undefined;
 		const attempt = numberField(record, "attempt_count");
-		const review = active.get(crewTaskId);
-		const reviewing = (review?.attempt === (attempt ?? 0) || localReviews.get(crewTaskId) === (attempt ?? 0))
-			&& (rawState === "completed" || rawState === "running" || rawState === "review");
-		const state = reviewing ? "review" : rawState;
-		if (state === "completed") completed += 1;
-		const verdict = state === "review" ? undefined : verdicts.get(crewTaskId);
 		const model = verified ? stringField(record, "model") : undefined;
+		const title = bounded(stringField(record, "title") ?? stringField(record, "summary") ?? crewTaskId, TITLE_LIMIT);
+		outcomes.update(JSON.stringify([crewTaskId, title, state, attempt, verdict]));
 		tasks.push({
 			crew_task_id: crewTaskId,
-			title: bounded(stringField(record, "title") ?? stringField(record, "summary") ?? crewTaskId, TITLE_LIMIT),
+			title,
 			state,
 			...(model === undefined ? {} : { model: bounded(model, 160) }),
-			...(verdict === undefined ? {} : { review_verdict: bounded(verdict, VERDICT_LIMIT) }),
+			...(verdict === undefined ? {} : { review_verdict: verdict }),
 			...(attempt === undefined ? {} : { attempt }),
 		});
 	}
-	return {
-		tasks: tasks.slice(0, CREW_PROGRESS_TASK_LIMIT),
-		total: tasks.length,
-		completed,
-	};
+	return { tasks, counts, workerDraining, outcomeKey: outcomes.digest("hex") };
 }
 
-interface RunStateSummary {
-	status: CrewRunStatus;
-	running: boolean;
-}
-
-function summarize(tasks: CrewProgressTask[], taskCount: number, completedCount: number, verified: boolean): RunStateSummary {
-	if (!verified) return { status: "stale", running: false };
-	if (tasks.some((task) => task.state === "running" || task.state === "review")) return { status: "running", running: true };
-	if (taskCount > 0 && completedCount >= taskCount) return { status: "finished", running: false };
-	if (tasks.some((task) => task.state === "blocked")) return { status: "blocked", running: false };
-	if (tasks.some((task) => task.state === "queued")) return { status: "queued", running: false };
-	return { status: "stopped", running: false };
+function summarize(counts: Record<CrewTaskState, number>, taskCount: number, verified: boolean, settling: boolean): CrewRunStatus {
+	if (!verified) return "stale";
+	if (counts.running || counts.review) return "running";
+	if (counts.completed === taskCount) return settling ? "settling" : "finished";
+	if (counts.unknown) return "unknown";
+	if (counts.blocked) return "blocked";
+	if (counts.queued) return "queued";
+	return "stopped";
 }
 
 export interface CrewIdentity {
@@ -223,7 +232,7 @@ export interface CrewBoardScope {
 	scope?: CrewRunScope;
 	label?: string;
 	completionNote?: string;
-	/** Set only when the Crew reviewer runs in this Pi process. */
+	/** Set only when Crew workers/reviewers run in this Pi process. */
 	localCwd?: string;
 }
 
@@ -231,16 +240,22 @@ export function readCrewBoardProgress(options: CrewBoardScope): CrewProgressRun 
 	const { boardDir, identity } = options;
 	const verified = options.verified ?? (!identity || boardMatches(boardDir, identity));
 	const dispatcher = verified && identity ? readDispatcher(boardDir, identity) : undefined;
-	const localReviews = verified && options.localCwd ? activeTaskReviews(options.localCwd) : undefined;
-	const board = boardTasks(boardDir, verified, join(dirname(boardDir), "feed.jsonl"), dispatcher, localReviews);
-	if (board.total === 0) return undefined;
+	const localCwd = verified ? options.localCwd : undefined;
+	const board = boardTasks(boardDir, verified, taskActivities(boardDir, dispatcher, localCwd));
+	const task_count = board.tasks.length;
+	if (task_count === 0) return undefined;
+	const planCreatedAt = localCwd && stringField(readJson(join(boardDir, "plan.json")), "created_at");
+	const settling = board.workerDraining || !!(localCwd && planCreatedAt && hasWorkActivity(localCwd, planCreatedAt));
+	const status = summarize(board.counts, task_count, verified, settling);
+	const tasks = board.tasks.sort((a, b) => CREW_TASK_STATE_ORDER[a.state] - CREW_TASK_STATE_ORDER[b.state])
+		.slice(0, CREW_PROGRESS_TASK_LIMIT);
 	return {
 		scope: options.scope ?? "ordinary", sprint_id: options.label ?? identity?.sprint_id ?? "",
 		generation: identity?.generation ?? null, verified, dispatcher, completionNote: options.completionNote,
-		...summarize(board.tasks, board.total, board.completed, verified),
+		status, running: status === "running",
 		...(verified ? roleSettings(boardDir, identity) : {}),
-		task_count: board.total, completed_count: board.completed, tasks: board.tasks,
-		tasks_truncated: board.total - board.tasks.length,
+		task_count, completed_count: board.counts.completed, task_state_counts: board.counts, task_outcome_key: board.outcomeKey,
+		tasks, tasks_truncated: task_count - tasks.length,
 	};
 }
 

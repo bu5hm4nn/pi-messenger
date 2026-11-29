@@ -9,10 +9,10 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Dirs } from "../../lib.ts";
 import { generateMemorableName } from "../../lib.ts";
-import type { CrewParams, AppendEntryFn, ReviewFeedback, Task } from "../types.ts";
+import type { CrewParams, AppendEntryFn, Plan, ReviewFeedback, Task } from "../types.ts";
 import { result } from "../utils/result.ts";
 import { resolveModel, spawnAgents } from "../agents.ts";
-import { loadCrewConfig } from "../utils/config.ts";
+import { loadCrewConfig, type CrewConfig } from "../utils/config.ts";
 import { discoverCrewAgents, discoverCrewSkills } from "../utils/discover.ts";
 import { buildWorkerPrompt } from "../prompt.ts";
 import * as teamStore from "../team/store.ts";
@@ -23,6 +23,7 @@ import { autonomousState, isAutonomousForCwd, startAutonomous, stopAutonomous, a
 import { getAvailableLobbyWorkers, assignTaskToLobbyWorker, cleanupUnassignedAliveFiles } from "../lobby.ts";
 import { logFeedEvent } from "../../feed.ts";
 import { approvalTaskSummaries } from "../utils/task-format.ts";
+import { beginWorkActivity } from "../live-progress.ts";
 
 function revisionHint(taskId: string): string {
   return `pi_messenger({ action: "task.revise", id: "${taskId}", prompt: "Address approval feedback" })`;
@@ -43,7 +44,6 @@ export async function execute(
 ) {
   const cwd = ctx.cwd;
   const config = loadCrewConfig(getCrewDir(cwd));
-  const { autonomous, concurrency: concurrencyOverride } = params;
 
   // Verify plan exists
   const plan = store.getPlan(cwd);
@@ -54,6 +54,26 @@ export async function execute(
     });
   }
 
+  const end = beginWorkActivity(cwd, plan.created_at);
+  try {
+    return await executeWork(plan, config, params, dirs, ctx, appendEntry, signal, sessionModel);
+  } finally {
+    end();
+  }
+}
+
+async function executeWork(
+  plan: Plan,
+  config: CrewConfig,
+  params: CrewParams,
+  dirs: Dirs,
+  ctx: ExtensionContext,
+  appendEntry: AppendEntryFn,
+  signal?: AbortSignal,
+  sessionModel?: string,
+) {
+  const cwd = ctx.cwd;
+  const { autonomous, concurrency: concurrencyOverride } = params;
   // Check for worker agent
   const availableAgents = discoverCrewAgents(cwd);
   const hasWorker = availableAgents.some(a => a.name === "crew-worker");
@@ -663,6 +683,7 @@ export async function execute(
           status: "done",
           dispatchToken: attribution.token,
           owner: attribution.owner,
+          reviewedAttempt: rr.details?.reviewedAttempt as store.ReviewAttribution["reviewedAttempt"],
         });
         if (!applied) {
           store.appendTaskProgress(cwd, taskId, "system",

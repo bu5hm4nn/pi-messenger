@@ -68,6 +68,7 @@ export async function execute(
       status: review.details?.reviewedStatus as Task["status"],
       dispatchToken: review.details?.reviewedDispatchToken as string | undefined,
       owner: review.details?.reviewedOwner as string | undefined,
+      reviewedAttempt: review.details?.reviewedAttempt as store.ReviewAttribution["reviewedAttempt"],
     });
     const shortSummary = feedback.summary.split("\n")[0].slice(0, 120);
     store.appendTaskProgress(cwd, target, "system",
@@ -92,7 +93,7 @@ function reviewBoundary(cwd: string, task: Task) {
   const review = { id: randomUUID(), attempt: task.attempt_count ?? 0, dispatcher_id: process.env.PI_MESSENGER_DISPATCHER_ID };
   const observe = (type: Extract<FeedEvent["type"], "task.review.start" | "task.review.end">) =>
     appendFeedEvent(cwd, { ts: new Date().toISOString(), agent: "crew-reviewer", target: task.id, type, review });
-  const end = beginTaskReview(cwd, task.id, review.id, review.attempt);
+  const end = beginTaskReview(cwd, task);
   observe("task.review.start");
   return () => { end(); observe("task.review.end"); };
 }
@@ -212,6 +213,7 @@ ${verdict.verdict === "SHIP" ? "✅ Ready to merge!" : verdict.verdict === "NEED
     // Attribution captured before the reviewer ran; the caller re-checks it
     // inside the guarded mutation.
     reviewedStatus: task.status,
+    reviewedAttempt: store.reviewAttempt(task),
     reviewedDispatchToken: task.completed_dispatch ?? task.dispatch_token,
     reviewedOwner: task.completed_by ?? task.assigned_to,
   });

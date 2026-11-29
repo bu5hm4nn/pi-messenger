@@ -2,18 +2,18 @@
 // follows Pi's native tool expansion and handles a header click locally.
 import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
-import { readCrewProgress, type CrewProgressProjection, type CrewProgressRun, type CrewProgressTask, type CrewRoleSettings } from "./projection.ts";
+import { truncateToWidth } from "@earendil-works/pi-tui";
+import { CREW_TASK_STATE_ORDER, readCrewProgress, type CrewProgressProjection, type CrewProgressRun, type CrewProgressTask, type CrewRoleSettings } from "./projection.ts";
 
 export const CREW_PROGRESS_WIDGET_ID = "pi-messenger-crew-progress";
 export const CREW_PROGRESS_REFRESH_MS = 5000;
 export const CREW_PROGRESS_FRAME_MS = 120;
 export const CREW_PROGRESS_RETENTION_MS = 10_000;
 const COMPACT_TASK_LIMIT = 6;
-const COMPACT_STATE_ORDER = { running: 0, review: 1, blocked: 2, queued: 3, completed: 4, unknown: 5 };
 const SPINNER = Array.from("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏");
-const RUN_ICON = { running: "●", queued: "○", blocked: "⊘", finished: "✓", stopped: "■", stale: "⚠" };
+const RUN_ICON = { running: "●", queued: "○", blocked: "⊘", finished: "✓", settling: "○", unknown: "?", stopped: "■", stale: "⚠" };
 const TASK_ICON = { running: "●", queued: "○", blocked: "⊘", completed: "✓", review: "◈", unknown: "?" };
-const RUN_TONE = { running: "accent", queued: "muted", blocked: "warning", finished: "success", stopped: "muted", stale: "warning" } as const;
+const RUN_TONE = { running: "accent", queued: "muted", blocked: "warning", finished: "success", settling: "accent", unknown: "warning", stopped: "muted", stale: "warning" } as const;
 const TASK_TONE = { running: "accent", queued: "muted", blocked: "warning", completed: "success", review: "accent", unknown: "muted" } as const;
 
 function runIsRunning(run: CrewProgressRun): boolean {
@@ -23,10 +23,10 @@ function runIsRunning(run: CrewProgressRun): boolean {
 function runCounts(run: CrewProgressRun): string {
 	if (!run.verified) return "unverified";
 	const counts: string[] = [];
-	for (const state of ["running", "review", "queued", "blocked"] as const) {
-		const count = run.tasks.filter((task) => task.state === state).length;
+	for (const state of ["running", "review", "queued", "blocked", "unknown"] as const) {
+		const count = run.task_state_counts?.[state] ?? run.tasks.filter((task) => task.state === state).length;
 		if (count > 0 && (state !== "running" || runIsRunning(run))) {
-			counts.push(`${run.tasks_truncated > 0 ? "≥" : ""}${count} ${state === "review" ? "reviewing" : state}`);
+			counts.push(`${!run.task_state_counts && run.tasks_truncated > 0 ? "≥" : ""}${count} ${state === "review" ? "reviewing" : state}`);
 		}
 	}
 	counts.push(`${run.completed_count}/${run.task_count} done`);
@@ -48,6 +48,8 @@ function runCondition(run: CrewProgressRun, status: CrewProgressRun["status"]): 
 		case "stale": return "stale run identity — not running";
 		case "stopped": return "stopped — not running";
 		case "finished": return finishedCondition(run);
+		case "settling": return "tasks done · settling";
+		case "unknown": return "work status unknown";
 		case "blocked": return "blocked — not running";
 		default: return undefined;
 	}
@@ -82,7 +84,7 @@ function headerRow(run: CrewProgressRun, frame: number, hidden: number, hint?: s
 	const settling = status === "finished" && dispatcherIsLive(run);
 	const unsettled = status === "finished" && run.dispatcher && run.dispatcher.state !== "exited";
 	const tone = settling ? "accent" : unsettled ? "warning" : RUN_TONE[status];
-	const icon = status === "running" || (settling && dispatcherInTurn(run)) ? SPINNER[frame % SPINNER.length]
+	const icon = status === "running" || status === "settling" || (settling && dispatcherInTurn(run)) ? SPINNER[frame % SPINNER.length]
 		: settling ? "○" : unsettled ? "⚠" : RUN_ICON[status];
 	const scope = run.scope === "scoped" ? "scoped" : run.sprint_id;
 	const identity = run.scope === "scoped" ? run.story_id ?? run.run_id : undefined;
@@ -102,9 +104,9 @@ function dispatcherInTurn(run: CrewProgressRun): boolean {
 }
 
 function liveDispatcherLabel(run: CrewProgressRun): string {
-	if (run.status === "finished") return "finishing…";
+	if (run.status === "finished" || run.status === "settling") return "finishing…";
 	if (run.dispatcher?.activity === "waiting") return "waiting for Crew";
-	if (run.dispatcher?.state === "starting" || run.tasks.every((task) => task.state === "queued")) return "starting Crew…";
+	if (run.dispatcher?.state === "starting" || (run.task_state_counts?.queued ?? run.tasks.filter((task) => task.state === "queued").length) === run.task_count) return "starting Crew…";
 	if (run.dispatcher?.activity === "turn") return "active";
 	return run.dispatcher?.activity === "idle" ? "idle" : "process live";
 }
@@ -128,14 +130,14 @@ function detailRows(run: CrewProgressRun, shown: CrewProgressTask[], remaining: 
 		text: taskLine(task, index === shown.length - 1 && remaining === 0, activeFrame), tone: TASK_TONE[task.state],
 		badge: taskModelBadge(run, task),
 	}));
-	if (remaining > 0) rows.push({ text: `  └─ … ${remaining} more task${remaining === 1 ? "" : "s"} (not observed)`, tone: "dim" });
+	if (remaining > 0) rows.push({ text: `  └─ … ${remaining} more task${remaining === 1 ? "" : "s"} (not shown)`, tone: "dim" });
 	return rows;
 }
 
 function taskPreview(runs: CrewProgressRun[], slots: number): Set<CrewProgressTask> {
 	if (slots <= 0) return new Set();
 	return new Set(runs.flatMap((run) => run.tasks)
-		.sort((a, b) => COMPACT_STATE_ORDER[a.state] - COMPACT_STATE_ORDER[b.state]).slice(0, slots));
+		.sort((a, b) => CREW_TASK_STATE_ORDER[a.state] - CREW_TASK_STATE_ORDER[b.state]).slice(0, slots));
 }
 
 function widgetRows(runs: CrewProgressRun[], expanded: boolean, frame: number, hint?: string, slots = 0): Row[] {
@@ -170,28 +172,12 @@ export type CrewProgressWidgetFactory = (tui: TuiLike, theme?: Pick<Theme, "fg">
 const cleanText = (text: string) => stripVTControlCharacters(text).replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ");
 
 function renderRow(row: Row, width: number, theme?: Pick<Theme, "fg">): string {
-	const fitted = fitLine(rowText(row), width);
+	// Pi can insert ANSI resets around the ellipsis; remove them before splitting and styling the badge.
+	const fitted = stripVTControlCharacters(truncateToWidth(cleanText(rowText(row)), width, "…"));
 	if (!theme) return fitted;
 	const badgeStart = row.badge ? cleanText(row.text).length : fitted.length;
 	if (fitted.length <= badgeStart) return theme.fg(row.tone, fitted);
 	return theme.fg(row.tone, fitted.slice(0, badgeStart)) + theme.fg("dim", fitted.slice(badgeStart));
-}
-
-const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-// Fit unstyled text without splitting graphemes. Only the widget's own glyphs
-// and printable ASCII are assumed narrow; other code points get two cells.
-function fitLine(line: string, width: number): string {
-	if (width <= 0) return "";
-	const text = cleanText(line);
-	let cells = 0;
-	let prefix = "";
-	for (const { segment } of GRAPHEMES.segment(text)) {
-		const next = cells + (/^[\x20-\x7e·…≥○●⊘✓■⚠◈├└─⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]$/u.test(segment) ? 1 : 2 * Array.from(segment).length);
-		if (next > width) return `${prefix}…`;
-		if (next < width) prefix += segment;
-		cells = next;
-	}
-	return text;
 }
 
 function isHeaderClick(event: unknown): boolean {
@@ -211,21 +197,34 @@ function visibilityKey(run: CrewProgressRun): string {
 	return JSON.stringify([run.scope, run.run_id, run.sprint_id, run.generation]);
 }
 
-/** Keep the last result briefly, without letting polling bring it back. */
+// Use outcomes, not the whole observation: heartbeat/activity updates and
+// display-only model metadata should not postpone dismissal or revive a run.
+function outcomeKey(run: CrewProgressRun): string {
+	const counts = run.task_state_counts;
+	const dispatcher = run.verified ? run.dispatcher : undefined;
+	return JSON.stringify([run.verified, run.status, run.task_count, run.completed_count,
+		counts && [counts.running, counts.review, counts.blocked, counts.queued, counts.completed, counts.unknown],
+		run.task_outcome_key ?? run.tasks.map((task) => [task.crew_task_id, task.title, task.external_task_id, task.state, task.attempt, task.review_verdict]),
+		dispatcher?.state, dispatcher?.state === "failed" ? dispatcher.exitCode : undefined]);
+}
+
+/** Keep each newly observed result briefly, without reviving duplicate polls. */
 function createRunRetention() {
-	const deadlines = new Map<string, number>();
+	const deadlines = new Map<string, { outcome: string; deadline: number }>();
 	return (runs: CrewProgressRun[], now: number) => {
 		const seen = new Set<string>();
 		let next = Infinity;
 		const visible = runs.filter((run) => {
 			const key = visibilityKey(run);
 			seen.add(key);
-			if (runIsRunning(run) || dispatcherIsLive(run)) {
+			if (runIsRunning(run) || run.status === "settling" || dispatcherIsLive(run)) {
 				deadlines.delete(key);
 				return true;
 			}
-			const deadline = deadlines.get(key) ?? now + CREW_PROGRESS_RETENTION_MS;
-			deadlines.set(key, deadline);
+			const outcome = outcomeKey(run);
+			const previous = deadlines.get(key);
+			const deadline = previous?.outcome === outcome ? previous.deadline : now + CREW_PROGRESS_RETENTION_MS;
+			deadlines.set(key, { outcome, deadline });
 			if (deadline <= now) return false;
 			next = Math.min(next, deadline);
 			return true;
@@ -248,7 +247,7 @@ export function createCrewProgressController(options: CrewProgressControllerOpti
 	let cleanup: ReturnType<typeof setTimeout> | undefined;
 
 	function syncAnimation(): void {
-		if (!runs.some((run) => runIsRunning(run) || dispatcherInTurn(run))) {
+		if (!runs.some((run) => runIsRunning(run) || run.status === "settling" || dispatcherInTurn(run))) {
 			if (animation !== undefined) clearInterval(animation);
 			animation = undefined;
 			frame = 0;

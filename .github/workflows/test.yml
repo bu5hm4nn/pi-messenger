@@ -23,10 +23,11 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '26.13.1'
-          cache: npm
+          package-manager-cache: false
 
       - name: Install repository dependencies
-        run: npm ci
+        # The repository intentionally does not track a package lock.
+        run: npm install --no-package-lock --no-audit --no-fund
 
       - name: Set up offline fullscreen test tools
         run: |
@@ -38,7 +39,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends "tmux=$version"
           fi
           tmux -V
-          # The lockfile's Pi is for extension development; the E2E needs a newer CLI.
+          # Keep the E2E CLI independent of the repo's extension peer dependencies.
           npm install --prefix "$RUNNER_TEMP/pi-e2e" --no-audit --no-fund @earendil-works/pi-coding-agent@1.7.0
           pi_bin="$RUNNER_TEMP/pi-e2e/node_modules/.bin/pi"
           "$pi_bin" --version

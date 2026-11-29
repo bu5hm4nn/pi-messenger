@@ -84,6 +84,7 @@ import * as crewStore from "./crew/store.ts";
 import * as teamStore from "./crew/team/store.ts";
 import { runLegacyAgentCleanupMigration } from "./crew/utils/install.ts";
 import { getLiveWorkers, onLiveWorkersChanged } from "./crew/live-progress.ts";
+import { registerCrewProgressUi } from "./crew/progress/widget.ts";
 import { shutdownAllWorkers } from "./crew/agents.ts";
 import { shutdownLobbyWorkers } from "./crew/lobby.ts";
 
@@ -1228,4 +1229,6 @@ Usage (action-based API - preferred):
 
     return { block: true, reason: lines.join("\n") };
   });
+
+  registerCrewProgressUi(pi, { cwd: () => state.cwd || process.cwd() });
 }

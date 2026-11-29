@@ -91,7 +91,7 @@ Chat input supports `@Name msg` for DMs and `@all msg` for broadcasts. Text with
 
 ## Crew: Task Orchestration
 
-Crew turns a PRD into a dependency graph of tasks, then executes them in parallel waves.
+Crew turns a PRD into a dependency graph of tasks, then executes them in parallel waves. The Pi progress widget shows active tasks and reviews above the editor; press **Ctrl+O** to expand it. Try the [interactive progress demo](demo/crew-progress/README.md) for offline failure and retry scenarios.
 
 Crew logs are per project, under that project's working directory: `.pi/messenger/crew/`. For example, if you run Crew from `/path/to/my-app`, the planner log lives at `/path/to/my-app/.pi/messenger/crew/planning-progress.md`.
 

@@ -8,6 +8,7 @@
 import { execSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFeedEvent, type FeedEvent } from "../../feed.ts";
+import { beginTaskReview } from "../progress/review-activity.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CrewParams, ReviewFeedback, Task } from "../types.ts";
 import { result } from "../utils/result.ts";
@@ -88,9 +89,12 @@ export async function execute(
 // =============================================================================
 
 function reviewBoundary(cwd: string, task: Task) {
-  const review = { id: randomUUID(), attempt: task.attempt_count ?? 0, dispatcher_id: process.env.SCRUMBLE_DISPATCHER_ID };
-  return (type: Extract<FeedEvent["type"], "task.review.start" | "task.review.end">) =>
+  const review = { id: randomUUID(), attempt: task.attempt_count ?? 0, dispatcher_id: process.env.PI_MESSENGER_DISPATCHER_ID };
+  const observe = (type: Extract<FeedEvent["type"], "task.review.start" | "task.review.end">) =>
     appendFeedEvent(cwd, { ts: new Date().toISOString(), agent: "crew-reviewer", target: task.id, type, review });
+  const end = beginTaskReview(cwd, task.id, review.id, review.attempt);
+  observe("task.review.start");
+  return () => { end(); observe("task.review.end"); };
 }
 
 export async function reviewImplementation(cwd: string, taskId: string, modelOverride?: string) {
@@ -159,13 +163,12 @@ ${diff}
 Review this implementation following the crew-reviewer protocol.
 Output your verdict as SHIP, NEEDS_WORK, or MAJOR_RETHINK with detailed feedback.`;
 
-  const observe = reviewBoundary(cwd, task);
-  observe("task.review.start");
+  const endReview = reviewBoundary(cwd, task);
   const [reviewResult] = await spawnAgents([{
     agent: "crew-reviewer",
     task: prompt,
     modelOverride,
-  }], cwd).finally(() => observe("task.review.end"));
+  }], cwd).finally(endReview);
 
   if (reviewResult.exitCode !== 0) {
     return result(`Error: Reviewer failed: ${reviewResult.error ?? "Unknown error"}`, {

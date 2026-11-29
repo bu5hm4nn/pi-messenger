@@ -94,7 +94,7 @@ describe("reviewImplementation diff source", () => {
     const { readFeedEvents } = await import("../../feed.ts");
     const { reviewImplementation } = await import("../../crew/handlers/review.ts");
     const dispatcherId = "11111111-2222-4333-8444-555555555555";
-    vi.stubEnv("SCRUMBLE_DISPATCHER_ID", dispatcherId);
+    vi.stubEnv("PI_MESSENGER_DISPATCHER_ID", dispatcherId);
     try {
       spawnAgentsMock.mockImplementationOnce(async () => {
         const [start] = readFeedEvents(cwd, 1);

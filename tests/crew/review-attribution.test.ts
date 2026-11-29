@@ -162,8 +162,16 @@ describe("auto-review completion attribution", () => {
     expect(after.completed_by).toBe("WorkerA-1234");
   });
 
-  it("A's own completion is still auto-reviewed", async () => {
+  it("A's own completion stays settling through drain and is still auto-reviewed", async () => {
     const task = store.createTask(dirs.cwd, "Task one", "Desc one");
+    const { readCrewProgress } = await import("../../crew/progress/projection.ts");
+    const run = () => readCrewProgress(dirs.cwd, true).runs[0];
+    const defaultReview = vi.mocked(reviewHandler.reviewImplementation).getMockImplementation()!;
+    vi.mocked(reviewHandler.reviewImplementation).mockImplementationOnce(async (...args) => {
+      // worker receipt is in; the new review hasn't registered yet
+      expect(run()).toMatchObject({ status: "settling", running: false, completed_count: 1 });
+      return defaultReview(...args);
+    });
 
     vi.mocked(agents.spawnAgents).mockImplementation(async (tasks: Array<{ taskId?: string; workerName?: string }>) => {
       const workerA = tasks[0]?.workerName!;
@@ -171,6 +179,7 @@ describe("auto-review completion attribution", () => {
       store.startTask(dirs.cwd, task.id, workerA, { dispatchToken: claimedA?.dispatch_token });
       store.updateTask(dirs.cwd, task.id, { base_commit: "abc12345" });
       store.completeTask(dirs.cwd, task.id, "A landed", undefined, workerA, { dispatchToken: claimedA?.dispatch_token });
+      expect(run()).toMatchObject({ status: "settling", completed_count: 1 });
       return [makeResult(task.id, workerA)];
     });
 
@@ -187,6 +196,7 @@ describe("auto-review completion attribution", () => {
     expect(after.completed_by).toBeTruthy();
     expect(after.review_count).toBe(1);
     expect(response.details.succeeded).toContain(task.id);
+    expect(run()).toMatchObject({ status: "finished", tasks: [{ state: "completed", review_verdict: "SHIP" }] });
   });
 
   it("discards an async review verdict when completion attribution changed during review", async () => {

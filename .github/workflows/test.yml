@@ -29,6 +29,9 @@ jobs:
         # The repository intentionally does not track a package lock.
         run: npm install --no-package-lock --no-audit --no-fund
 
+      - name: Typecheck
+        run: npm run typecheck
+
       - name: Set up offline fullscreen test tools
         run: |
           if ! command -v tmux >/dev/null; then

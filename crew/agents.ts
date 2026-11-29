@@ -408,7 +408,7 @@ async function runAgent(
       return;
     }
     if (task.taskId) {
-      registerWorker({ type: "worker", proc, name: workerName, cwd, taskId: task.taskId });
+      registerWorker({ type: "worker", proc, name: workerName, cwd, taskId: task.taskId, dispatchToken });
     }
     let gracefulShutdownRequested = false;
     let discoveredWorkerName: string | null = null;
@@ -462,7 +462,7 @@ async function runAgent(
     proc.on("close", (code) => {
       if (task.taskId) {
         removeLiveWorker(cwd, task.taskId);
-        unregisterWorker(cwd, task.taskId);
+        unregisterWorker(cwd, task.taskId, proc);
       }
       const exitCode = terminalProviderError ? 1 : code ?? 1;
       progress.status = exitCode === 0 ? "completed" : "failed";

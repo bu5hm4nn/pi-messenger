@@ -79,6 +79,8 @@ export interface Task {
   budget_baseline?: number;
   review_count?: number;         // How many times reviewed
   last_review?: ReviewFeedback;  // Feedback from last review (for retry)
+  /** Attempt actually observed by the reviewer; feedback may outlive it. */
+  last_review_attempt?: ReviewAttempt;
   /** Live dispatch reservation. Present only while a claim is outstanding. */
   dispatch_token?: string;
   /** Dispatch token that produced the current completion (review attribution). */
@@ -98,6 +100,13 @@ export interface Task {
    * Claims, starts and milestone auto-completion must refuse this task.
    */
   pending_split?: boolean;
+}
+
+export interface ReviewAttempt {
+  reviewed_status: TaskStatus;
+  created_at: string;
+  attempt_count: number;
+  generation: number;
 }
 
 export interface ReviewFeedback {

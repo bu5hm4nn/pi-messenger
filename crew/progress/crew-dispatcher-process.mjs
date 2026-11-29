@@ -1,7 +1,8 @@
 // Detached observer survives the launching Pi/CLI. It runs the same dispatcher
 // argv with inherited backend.log descriptors and reports process state only.
 import { spawn } from "node:child_process";
-import { DISPATCH_HEARTBEAT_MS, updateDispatcher } from "./crew-dispatcher-state.mjs";
+import { constants } from "node:os";
+import { DISPATCH_HEARTBEAT_MS, isCurrentDispatcher, updateDispatcher } from "./crew-dispatcher-state.mjs";
 
 const [directory, id, bin, ...args] = process.argv.slice(2);
 function report(state, code) {
@@ -16,24 +17,45 @@ function spawnFailed(error) {
 }
 
 let child;
-try {
-	child = spawn(bin, args, { stdio: "inherit",
-		env: { ...process.env, PI_MESSENGER_DISPATCHER_DIR: directory, PI_MESSENGER_DISPATCHER_ID: id } });
+if (!isCurrentDispatcher(directory, id)) {
+	console.error("Crew dispatcher launch was superseded or could not be verified; no backend was started.");
+	process.exitCode = 1;
+} else {
+	try {
+		child = spawn(bin, args, { stdio: "inherit",
+			env: { ...process.env, PI_MESSENGER_DISPATCHER_DIR: directory, PI_MESSENGER_DISPATCHER_ID: id } });
+	} catch (error) { spawnFailed(error); }
 }
-catch (error) { spawnFailed(error); }
 if (child) {
 	let timer;
+	let spawned = false;
+	const forwardedExitCodes = new Set();
+	const observationError = (error) => {
+		console.error(`Crew backend process error after spawn (${error.message}); continuing to observe until exit.`);
+	};
 	child.once("spawn", () => {
+		spawned = true;
 		report("active");
 		timer = setInterval(() => report("active"), DISPATCH_HEARTBEAT_MS);
 	});
-	child.once("error", (error) => { clearInterval(timer); spawnFailed(error); });
+	child.on("error", (error) => {
+		if (!spawned) spawnFailed(error);
+		else observationError(error);
+	});
 	child.once("exit", (code, signal) => {
 		clearInterval(timer);
-		report(signal ? "stopped" : code === 0 ? "exited" : "failed", code);
+		// Some dispatchers handle the signal and exit with the shell convention
+		// instead of terminating by signal. The same code without forwarding is
+		// just an ordinary failure.
+		report(signal || forwardedExitCodes.has(code) ? "stopped" : code === 0 ? "exited" : "failed", code);
 		process.exitCode = code ?? 1;
 	});
 	for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
-		process.on(signal, () => child.kill(signal));
+		process.on(signal, () => {
+			// Node emits some delivery errors and throws for unsupported signals.
+			try {
+				if (child.kill(signal)) forwardedExitCodes.add(128 + constants.signals[signal]);
+			} catch (error) { observationError(error); }
+		});
 	}
 }

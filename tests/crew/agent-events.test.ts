@@ -11,6 +11,7 @@ vi.mock("node:child_process", () => ({
 }));
 
 type MockProcess = EventEmitter & {
+  pid: number;
   stdout: EventEmitter;
   stderr: EventEmitter;
   exitCode: number | null;
@@ -20,6 +21,7 @@ type MockProcess = EventEmitter & {
 
 function createProcess(): MockProcess {
   const proc = new EventEmitter() as MockProcess;
+  proc.pid = 1;
   proc.stdout = new EventEmitter();
   proc.stderr = new EventEmitter();
   proc.exitCode = null;
@@ -119,6 +121,57 @@ describe("crew agent event handling", () => {
     expect(result.workerName).toBe("WaveAWorker");
     expect(result.dispatchToken).toBe(envToken);
     expect(store.getTask(dirs.cwd, task.id)?.dispatch_token).toBe(envToken);
+  });
+
+  it("keeps the replacement's native and detached activity when the old worker closes", async () => {
+    const store = await import("../../crew/store.ts");
+    const { spawnAgents } = await import("../../crew/agents.ts");
+    const { beginDispatcher, updateDispatcher } = await import("../../crew/progress/crew-dispatcher-state.mjs");
+    const { readCrewBoardProgress } = await import("../../crew/progress/projection.ts");
+    const { cwd, crewDir } = dirs;
+    store.createPlan(cwd, "docs/PRD.md");
+    const task = store.createTask(cwd, "Task one");
+    const identity = { sprint_id: "late-close", generation: 1 };
+    fs.writeFileSync(path.join(crewDir, "config.json"), JSON.stringify(identity));
+    const launch = beginDispatcher(crewDir, identity);
+    updateDispatcher(crewDir, launch, "active");
+    vi.stubEnv("PI_MESSENGER_DISPATCHER_DIR", crewDir);
+    vi.stubEnv("PI_MESSENGER_DISPATCHER_ID", launch);
+
+    const a = createProcess();
+    const b = createProcess();
+    const states = () => [
+      readCrewBoardProgress({ boardDir: crewDir, localCwd: cwd })?.tasks[0]?.state,
+      readCrewBoardProgress({ boardDir: crewDir, identity })?.tasks[0]?.state,
+    ];
+    const start = (proc: MockProcess, workerName: string) => {
+      spawnMock.mockReturnValueOnce(proc);
+      const receipt = spawnAgents([{ agent: "crew-worker", task: "Implement task", taskId: task.id, workerName }], cwd);
+      const dispatchToken = store.getTask(cwd, task.id)?.dispatch_token;
+      store.startTask(cwd, task.id, workerName, { dispatchToken });
+      return receipt;
+    };
+    const close = (proc: MockProcess) => {
+      proc.exitCode = 0;
+      proc.emit("close", 0);
+    };
+    try {
+      const oldReceipt = start(a, "WorkerA");
+      expect(states()).toEqual(["running", "running"]);
+      store.resetTask(cwd, task.id);
+      const newReceipt = start(b, "WorkerB");
+      expect(states()).toEqual(["running", "running"]);
+      close(a);
+      await oldReceipt;
+      expect(states()).toEqual(["running", "running"]);
+      close(b);
+      await newReceipt;
+      expect(states()).toEqual(["unknown", "unknown"]);
+    } finally {
+      if (a.exitCode === null) close(a);
+      if (b.exitCode === null) close(b);
+      vi.unstubAllEnvs();
+    }
   });
 
   it("skips a dispatch whose task no longer exists instead of spawning", async () => {

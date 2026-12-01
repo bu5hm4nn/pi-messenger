@@ -4,6 +4,7 @@ import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { CREW_TASK_STATE_ORDER, readCrewProgress, type CrewProgressProjection, type CrewProgressRun, type CrewProgressTask, type CrewRoleSettings } from "./projection.ts";
+import { CREW_PROGRESS_OWNERSHIP_CHANNEL, createCrewProgressOwnershipGate, type CrewProgressOwnershipGate, type CrewProgressOwnershipMessage } from "./ownership.ts";
 
 export const CREW_PROGRESS_WIDGET_ID = "pi-messenger-crew-progress";
 export const CREW_PROGRESS_REFRESH_MS = 5000;
@@ -245,6 +246,8 @@ export function createCrewProgressController(options: CrewProgressControllerOpti
 	const retain = createRunRetention();
 	let latest: CrewProgressRun[] = [];
 	let cleanup: ReturnType<typeof setTimeout> | undefined;
+	// Another extension owns this project's Crew progress row: publish nothing.
+	let yielded = false;
 
 	function syncAnimation(): void {
 		if (!runs.some((run) => runIsRunning(run) || run.status === "settling" || dispatcherInTurn(run))) {
@@ -293,13 +296,17 @@ export function createCrewProgressController(options: CrewProgressControllerOpti
 	};
 
 	function update(next: CrewProgressRun[]): void {
-		const key = JSON.stringify(next);
+		// A yielded row keeps the observation internal: nothing is published, and a
+		// row already mounted is unmounted, so a host's claim is honoured on the
+		// spot instead of at the next poll.
+		const published = yielded ? [] : next;
+		const key = JSON.stringify(published);
 		if (snapshot === key) return;
 		const wasMounted = runs.length > 0;
-		runs = next;
+		runs = published;
 		snapshot = key;
 		syncAnimation();
-		if (next.length === 0) {
+		if (published.length === 0) {
 			options.setWidget(CREW_PROGRESS_WIDGET_ID, undefined);
 			requestRender = undefined;
 		} else if (!wasMounted) options.setWidget(CREW_PROGRESS_WIDGET_ID, widgetFactory);
@@ -324,6 +331,12 @@ export function createCrewProgressController(options: CrewProgressControllerOpti
 			latest = read(options.cwd()).runs;
 			present();
 		},
+		/** Yield the row to a live claim, or resume this engine's own projection. */
+		setYielded(value: boolean) {
+			if (disposed || yielded === value) return;
+			yielded = value;
+			present();
+		},
 		dispose() { disposed = true; latest = []; present(); },
 	};
 }
@@ -337,10 +350,13 @@ export interface CrewProgressUiOptions {
 export function registerCrewProgressUi(pi: ExtensionAPI, options: CrewProgressUiOptions): void {
 	if (process.env.PI_SUBAGENT_CHILD === "1") return;
 	let controller: ReturnType<typeof createCrewProgressController> | undefined;
+	let gate: CrewProgressOwnershipGate | undefined;
 	let timer: ReturnType<typeof setInterval> | undefined;
 	const stop = () => {
 		if (timer !== undefined) clearInterval(timer);
 		timer = undefined;
+		gate?.dispose();
+		gate = undefined;
 		controller?.dispose();
 		controller = undefined;
 	};
@@ -353,9 +369,43 @@ export function registerCrewProgressUi(pi: ExtensionAPI, options: CrewProgressUi
 			getToolsExpanded: typeof ui.getToolsExpanded === "function" ? () => ui.getToolsExpanded() : undefined,
 			setWidget: (id, content) => ui.setWidget(id, content),
 		});
+		// Ownership is negotiated on Pi's session-scoped extension event bus, so a
+		// host that launched this Crew run (and alone can verify the board's stored
+		// identity) takes the single row: this widget announces that it can yield,
+		// answers every query, and publishes nothing while a live claim names this
+		// project root. Without such a claim the row stays this engine's own.
+		gate = crewProgressGate(pi, options, (yielded) => controller?.setYielded(yielded));
+		gate?.announce();
 		controller.refresh();
-		timer = setInterval(() => controller?.refresh(), options.refreshMs ?? CREW_PROGRESS_REFRESH_MS);
+		timer = setInterval(() => {
+			gate?.renew();
+			controller?.refresh();
+		}, options.refreshMs ?? CREW_PROGRESS_REFRESH_MS);
 		timer.unref?.();
 	});
 	pi.on("session_shutdown", stop);
+}
+
+/** The bus seam, or nothing when the host exposes no shared bus (an old Pi, a
+ * tool-only fake): the row then behaves exactly as before this contract. */
+function crewProgressGate(pi: ExtensionAPI, options: CrewProgressUiOptions,
+	yieldRow: (yielded: boolean) => void): CrewProgressOwnershipGate | undefined {
+	const events = pi.events;
+	if (!events || typeof events.on !== "function" || typeof events.emit !== "function") return undefined;
+	const emit = (message: CrewProgressOwnershipMessage): void => {
+		try {
+			events.emit(CREW_PROGRESS_OWNERSHIP_CHANNEL, message);
+		} catch {
+			// A bus bound to a replaced session must never break a repaint.
+		}
+	};
+	try {
+		return createCrewProgressOwnershipGate({
+			root: options.cwd, emit,
+			subscribe: (handler) => events.on(CREW_PROGRESS_OWNERSHIP_CHANNEL, handler),
+			yieldRow,
+		});
+	} catch {
+		return undefined;
+	}
 }

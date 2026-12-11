@@ -1,11 +1,14 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 export const DISPATCH_HEARTBEAT_MS = 2_000;
 const FRESH_MS = 12_000;
+const RECORD_LIMIT_BYTES = 1024;
 const latest = (dir) => join(dir, "crew-dispatcher.json");
 const statusPath = (dir, id) => join(dir, `crew-dispatcher-${id}.json`);
+const backendTicketPath = (dir, id) => join(dir, `crew-dispatcher-${id}-backend-ticket`);
+const backendSpawnPath = (dir, id) => join(dir, `crew-dispatcher-${id}-backend-spawn.json`);
 const settingsPath = (dir, id) => join(dir, `crew-dispatcher-${id}-settings.json`);
 const activityPath = (dir, id) => join(dir, `crew-dispatcher-${id}-activity.json`);
 const validId = (id) => typeof id === "string" && /^[0-9a-f-]{36}$/.test(id);
@@ -20,7 +23,7 @@ function readRecord(path) {
 	let fd;
 	try {
 		fd = openSync(path, "r");
-		const bytes = Buffer.alloc(1024);
+		const bytes = Buffer.alloc(RECORD_LIMIT_BYTES);
 		const size = readSync(fd, bytes, 0, bytes.length);
 		return size < bytes.length ? JSON.parse(bytes.toString("utf8", 0, size)) : undefined;
 	} catch { return undefined; }
@@ -52,18 +55,107 @@ export function isCurrentDispatcher(dir, id) {
 	return validId(id) && readRecord(latest(dir))?.id === id;
 }
 
+function physicalBoard(dir) {
+	try {
+		const board = realpathSync(dir);
+		const stat = lstatSync(board, { bigint: true });
+		if (!stat.isDirectory()) return undefined;
+		// Keep the path for local I/O, not in the bounded records. Device and
+		// inode also distinguish replacement at the same canonical path.
+		const boardFingerprint = createHash("sha256").update(board).digest("hex");
+		return { board, boardFingerprint, device: String(stat.dev), inode: String(stat.ino) };
+	} catch { /* Board identity is unavailable. */ }
+}
+
+function matchesBoard(record, physical) {
+	return physical !== undefined && record?.boardFingerprint === physical.boardFingerprint
+		&& record.device === physical.device && record.inode === physical.inode;
+}
+
+function matchesLaunch(record, { id, sprint_id, generation }) {
+	return typeof sprint_id === "string" && Number.isInteger(generation)
+		&& record?.id === id && record.sprint_id === sprint_id && record.generation === generation;
+}
+
+function isCurrentBackendLaunch(dir, launch) {
+	const physical = physicalBoard(dir);
+	return matchesBoard(launch, physical) && matchesLaunch(readRecord(latest(physical.board)), launch);
+}
+
+function backendRefusalRecord({ id, sprint_id, generation, boardFingerprint, device, inode }) {
+	const proof = { id, sprint_id, generation, boardFingerprint, device, inode, state: "backend-exec-refused" };
+	// The proof is larger than the ticket. Reserve room for it before admitting
+	// the launch, and use the same exclusive byte limit as readRecord.
+	if (Buffer.byteLength(JSON.stringify(proof)) >= RECORD_LIMIT_BYTES) {
+		throw new Error("Crew dispatcher launch record is too large.");
+	}
+	return proof;
+}
+
+/** One observer may attempt the backend spawn. An incomplete claim is never retried. */
+export function claimDispatcherBackendSpawn(dir, id) {
+	if (!validId(id)) return undefined;
+	const physical = physicalBoard(dir);
+	if (!physical) return undefined;
+	const { board } = physical;
+	const ticket = backendTicketPath(board, id);
+	const launch = readRecord(ticket);
+	// Consume only the original board's pre-spawn token. A copied ticket or
+	// changed marker cannot supply a new board or scope for the attempt.
+	if (launch?.id !== id || !matchesBoard(launch, physical)
+		|| !matchesLaunch(readRecord(latest(board)), launch)) return undefined;
+	const receipt = readRecord(statusPath(board, id));
+	if (receipt?.id !== id || receipt.state !== "starting") return undefined;
+	const proof = backendRefusalRecord(launch);
+	try { unlinkSync(ticket); }
+	catch (error) {
+		if (error.code === "ENOENT") return undefined;
+		throw error;
+	}
+	if (!isCurrentBackendLaunch(dir, launch)) return undefined;
+	return () => {
+		if (!isCurrentBackendLaunch(dir, launch)) return;
+		writeRecord(backendSpawnPath(board, id), proof);
+	};
+}
+
+/** Only proves the observed backend never started for this attempt. It does not
+ * prove cessation for any backend that started, or cover other launch paths. */
+export function wasDispatcherBackendNeverStarted(dir, { sprint_id, generation }, id) {
+	if (!validId(id) || typeof sprint_id !== "string" || !Number.isInteger(generation)) return false;
+	const physical = physicalBoard(dir);
+	if (!physical) return false;
+	const { board } = physical;
+	const proof = readRecord(backendSpawnPath(board, id));
+	if (proof?.state !== "backend-exec-refused" || !matchesBoard(proof, physical)
+		|| !matchesLaunch(proof, { id, sprint_id, generation })) return false;
+	const receipt = readRecord(statusPath(board, id));
+	if (receipt?.id !== id || receipt.state !== "failed" || receipt.exitCode !== undefined
+		|| !Number.isFinite(receipt.at) || receipt.at > Date.now()) return false;
+	try { lstatSync(backendTicketPath(board, id)); return false; }
+	catch (error) { if (error.code !== "ENOENT") return false; }
+	return isCurrentBackendLaunch(dir, proof);
+}
+
 export function beginDispatcher(dir, { sprint_id, generation }) {
-	const previous = readRecord(latest(dir));
+	const physical = physicalBoard(dir);
+	if (!physical) throw new Error("Could not verify the Crew dispatcher board directory.");
+	const { board, ...binding } = physical;
 	const id = randomUUID();
-	writeRecord(latest(dir), { id, sprint_id, generation });
+	const marker = { id, sprint_id, generation };
+	const ticket = { ...marker, ...binding };
+	backendRefusalRecord(ticket);
+	const previous = readRecord(latest(board));
+	writeRecord(latest(board), marker);
 	if (validId(previous?.id)) {
-		clearObservations(dir, previous.id);
-		for (const path of [statusPath(dir, previous.id), settingsPath(dir, previous.id), activityPath(dir, previous.id)]) {
+		clearObservations(board, previous.id);
+		for (const path of [statusPath(board, previous.id), backendTicketPath(board, previous.id), backendSpawnPath(board, previous.id), settingsPath(board, previous.id), activityPath(board, previous.id)]) {
 			try { unlinkSync(path); } catch {}
 		}
 	}
-	try { mkdirSync(observations(dir, id)); } catch { /* Optional observation. */ }
-	updateDispatcher(dir, id, "starting");
+	try { mkdirSync(observations(board, id)); } catch { /* Optional observation. */ }
+	writeRecord(backendTicketPath(board, id), ticket);
+	updateDispatcher(board, id, "starting");
 	return id;
 }
 

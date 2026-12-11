@@ -1,8 +1,9 @@
 // Detached observer survives the launching Pi/CLI. It runs the same dispatcher
-// argv with inherited backend.log descriptors and reports process state only.
+// argv with inherited backend.log descriptors. A direct exit is display
+// evidence only; this observer does not track descendant writers.
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
-import { DISPATCH_HEARTBEAT_MS, isCurrentDispatcher, updateDispatcher } from "./crew-dispatcher-state.mjs";
+import { claimDispatcherBackendSpawn, DISPATCH_HEARTBEAT_MS, updateDispatcher } from "./crew-dispatcher-state.mjs";
 
 const [directory, id, bin, ...args] = process.argv.slice(2);
 function report(state, code) {
@@ -17,8 +18,11 @@ function spawnFailed(error) {
 }
 
 let child;
-if (!isCurrentDispatcher(directory, id)) {
-	console.error("Crew dispatcher launch was superseded or could not be verified; no backend was started.");
+let recordBackendNeverStarted;
+try { recordBackendNeverStarted = claimDispatcherBackendSpawn(directory, id); }
+catch { /* Cannot consume admission. Do not start a backend. */ }
+if (!recordBackendNeverStarted) {
+	console.error("Crew dispatcher launch was superseded, already attempted, or could not be verified; this observer did not start a backend.");
 	process.exitCode = 1;
 } else {
 	try {
@@ -39,8 +43,14 @@ if (child) {
 		timer = setInterval(() => report("active"), DISPATCH_HEARTBEAT_MS);
 	});
 	child.on("error", (error) => {
-		if (!spawned) spawnFailed(error);
-		else observationError(error);
+		if (!spawned) {
+			// Only an explicit exec refusal from this spawn qualifies. A thrown
+			// exception, delivery error or missing spawn event alone does not.
+			if (error.syscall === `spawn ${bin}` && ["ENOENT", "EACCES"].includes(error.code)) {
+				try { recordBackendNeverStarted(); } catch { /* Proof unavailable. */ }
+			}
+			spawnFailed(error);
+		} else observationError(error);
 	});
 	child.once("exit", (code, signal) => {
 		clearInterval(timer);

@@ -18,8 +18,8 @@ export interface ObservedDispatcherOptions {
   replaceUnconfirmedDispatcher?: boolean;
 }
 
-/** Start a detached backend and observe it without loading Messenger in the parent. */
-export function spawnObservedDispatcher(options: ObservedDispatcherOptions): void {
+/** Start detached observation and return its launch ID, not a spawn or exit acknowledgment. */
+export function spawnObservedDispatcher(options: ObservedDispatcherOptions): string {
   const { cwd, identity, bin, args, env = process.env } = options;
   const boardDir = resolve(cwd, options.boardDir);
   const guard = tryAcquireDirMutex(join(boardDir, ".dispatcher-launch"));
@@ -46,6 +46,7 @@ export function spawnObservedDispatcher(options: ObservedDispatcherOptions): voi
           process.stderr.write(`Crew dispatcher failed to spawn: ${error.message}\n`);
         });
         child.unref();
+        return id;
       } catch (error) {
         fail();
         throw error;
